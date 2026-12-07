@@ -190,3 +190,60 @@ class LinUCBPolicy(BasePolicy):
         x = encode_context(context).reshape(-1, 1)
         self.A[action] += x @ x.T
         self.b[action] += reward * x
+
+
+
+
+class LinearThompsonSamplingPolicy(BasePolicy):
+    """
+    Bandit contextuel linéaire bayésien (Linear Thompson Sampling - Agrawal & Goyal, 2013).
+    Échantillonne un vecteur de paramètres theta_tilde ~ N(theta_hat, v^2 * A_a^{-1})
+    pour chaque stratégie à chaque étape.
+    """
+
+    def __init__(self, v: float = 0.25, n_features: int = 11, seed: int = 42):
+        super().__init__(name=f"LinTS(v={v})")
+        self.v = v
+        self.d = n_features
+        self.rng = np.random.default_rng(seed)
+
+        self.A: Dict[RemediationStrategy, np.ndarray] = {
+            strat: np.eye(self.d) for strat in self.strategies
+        }
+        self.b: Dict[RemediationStrategy, np.ndarray] = {
+            strat: np.zeros((self.d, 1)) for strat in self.strategies
+        }
+
+    def select_action(self, context: StudentContext):
+        x = encode_context(context).reshape(-1, 1)
+        sampled_scores: Dict[RemediationStrategy, float] = {}
+        mean_scores: Dict[RemediationStrategy, float] = {}
+
+        for strat in self.strategies:
+            A_inv = np.linalg.inv(self.A[strat])
+            theta_mean = (A_inv @ self.b[strat]).ravel()  # (d,)
+            cov = ((self.v ** 2) * A_inv)
+            # Symétrisation + léger jitter pour garantir la définie positivité numérique
+            cov = 0.5 * (cov + cov.T) + 1e-9 * np.eye(self.d)
+
+            theta_sample = self.rng.multivariate_normal(mean=theta_mean, cov=cov)
+            sampled_scores[strat] = float(theta_sample @ x.ravel())
+            mean_scores[strat] = float(theta_mean @ x.ravel())
+
+        ranked = sorted(sampled_scores.items(), key=lambda item: item[1], reverse=True)
+        best_strat = ranked[0][0]
+        alt_strat = ranked[1][0]
+
+        # Score de confiance calculé à partir des moyennes estimées (softmax)
+        means_arr = np.array([mean_scores[s] for s, _ in ranked])
+        exp_means = np.exp(means_arr - np.max(means_arr))
+        confidence = float(exp_means[0] / np.sum(exp_means))
+
+        return best_strat, round(confidence, 4), alt_strat
+
+    def update(
+        self, context: StudentContext, action: RemediationStrategy, reward: float
+    ) -> None:
+        x = encode_context(context).reshape(-1, 1)
+        self.A[action] += x @ x.T
+        self.b[action] += reward * x

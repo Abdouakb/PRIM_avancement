@@ -1,12 +1,14 @@
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from simulateurdonnéesélèves import StudentSimulator, RemediationStrategy
+from simulateurdonnéesélèves import StudentSimulator
 from policies import (
     BasePolicy,
     RandomPolicy,
     RuleBasedExpertPolicy,
     LinUCBPolicy,
+    LinearThompsonSamplingPolicy,
 )
 
 
@@ -27,7 +29,7 @@ def evaluate_policy(
         action, conf, _ = policy.select_action(ctx)
         outcome = sim.evaluate_intervention(ctx, action)
 
-        # Apprentissage en ligne (uniquement actif pour le bandit)
+        # Apprentissage en ligne (uniquement actif pour les bandits)
         policy.update(ctx, action, outcome.reward)
 
         logs.append(
@@ -57,6 +59,24 @@ def summarize_results(name: str, df: pd.DataFrame, tail_n: int = 1000) -> dict:
     }
 
 
+def plot_convergence(histories: dict, window: int = 250, output_path: str = "convergence_prim.png") -> None:
+    """Trace une moyenne mobile du reward pour comparer les politiques."""
+    plt.figure(figsize=(10, 5.5))
+    for pol_name, df_res in histories.items():
+        rolling_reward = df_res["reward"].rolling(window=window, min_periods=1).mean()
+        plt.plot(df_res["step"], rolling_reward, label=pol_name, linewidth=2)
+
+    plt.title(f"Évolution du reward moyen (fenêtre glissante de {window} interactions)")
+    plt.xlabel("Interaction (step)")
+    plt.ylabel("Reward moyen")
+    plt.grid(True, linestyle="--", alpha=0.4)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150)
+    plt.close()
+    print(f"\nGraphique sauvegardé : {output_path}")
+
+
 if __name__ == "__main__":
     N_INTERACTIONS = 5000
     LAMBDA_PENALTY = 1.0
@@ -70,28 +90,49 @@ if __name__ == "__main__":
     print("=== 1. CALIBRATION DE LINUCB (RECHERCHE D'ALPHA) ===")
     alphas = [0.05, 0.1, 0.25, 0.5, 1.0]
     best_alpha = None
-    best_score = -np.inf
-    calib_rows = []
+    best_ucb_score = -np.inf
+    ucb_rows = []
 
     for alpha in alphas:
-        bandit = LinUCBPolicy(alpha=alpha)
-        df_b = evaluate_policy(bandit, students, lambda_penalty=LAMBDA_PENALTY)
-        metrics = summarize_results(bandit.name, df_b)
-        calib_rows.append(metrics)
+        bandit_ucb = LinUCBPolicy(alpha=alpha)
+        df_b = evaluate_policy(bandit_ucb, students, lambda_penalty=LAMBDA_PENALTY)
+        metrics = summarize_results(bandit_ucb.name, df_b)
+        ucb_rows.append(metrics)
 
-        if metrics["Reward moyen (global)"] > best_score:
-            best_score = metrics["Reward moyen (global)"]
+        if metrics["Reward moyen (global)"] > best_ucb_score:
+            best_ucb_score = metrics["Reward moyen (global)"]
             best_alpha = alpha
 
-    print(pd.DataFrame(calib_rows).to_string(index=False))
+    print(pd.DataFrame(ucb_rows).to_string(index=False))
     print(f"\n-> Meilleur alpha retenu : {best_alpha}\n")
 
-    # 3. Comparaison finale : Random vs Système Expert vs LinUCB calibré
-    print("=== 2. COMPARAISON OBJECTIVE DES POLITIQUES ===")
+    # 3. Calibration de l'hyperparamètre v pour Linear Thompson Sampling
+    print("=== 2. CALIBRATION DE THOMPSON SAMPLING (RECHERCHE DE V) ===")
+    v_values = [0.05, 0.1, 0.25, 0.5, 1.0]
+    best_v = None
+    best_ts_score = -np.inf
+    ts_rows = []
+
+    for v in v_values:
+        bandit_ts = LinearThompsonSamplingPolicy(v=v, seed=42)
+        df_ts = evaluate_policy(bandit_ts, students, lambda_penalty=LAMBDA_PENALTY)
+        metrics = summarize_results(bandit_ts.name, df_ts)
+        ts_rows.append(metrics)
+
+        if metrics["Reward moyen (global)"] > best_ts_score:
+            best_ts_score = metrics["Reward moyen (global)"]
+            best_v = v
+
+    print(pd.DataFrame(ts_rows).to_string(index=False))
+    print(f"\n-> Meilleur v retenu : {best_v}\n")
+
+    # 4. Comparaison finale : Random vs Expert vs LinUCB vs Thompson Sampling
+    print("=== 3. COMPARAISON OBJECTIVE DES POLITIQUES ===")
     policies = [
         RandomPolicy(seed=42),
         RuleBasedExpertPolicy(),
         LinUCBPolicy(alpha=best_alpha),
+        LinearThompsonSamplingPolicy(v=best_v, seed=42),
     ]
 
     summary_rows = []
@@ -104,13 +145,18 @@ if __name__ == "__main__":
 
     print(pd.DataFrame(summary_rows).to_string(index=False))
 
-    # 4. Suivi de la convergence par tranches de 1000 interactions
-    print("\n=== 3. COURBE DE CONVERGENCE (REWARD MOYEN PAR TRANCHE DE 1000) ===")
+    # 5. Suivi de la convergence par tranches de 1000 interactions
+    print("\n=== 4. COURBE DE CONVERGENCE (REWARD MOYEN PAR TRANCHE DE 1000) ===")
     conv_data = {}
     for pol_name, df_res in histories.items():
         df_res["tranche"] = pd.cut(
             df_res["step"], bins=[0, 1000, 2000, 3000, 4000, 5000]
         )
-        conv_data[pol_name] = df_res.groupby("tranche", observed=False)["reward"].mean().round(4)
+        conv_data[pol_name] = (
+            df_res.groupby("tranche", observed=False)["reward"].mean().round(4)
+        )
 
     print(pd.DataFrame(conv_data))
+
+    # 6. Export du graphique de convergence
+    plot_convergence(histories, window=250, output_path="convergence_prim.png")
